@@ -36,7 +36,9 @@ on:
   workflow_call:
     inputs:
       check-workflows:
-        description: Workflow files that must all have passed on the pull request, space separated
+        # A merge goes to production, so at least one of these must start the
+        # built app and request it (smoke-test/action.yml), not only build it.
+        description: Workflow files that must all have passed on the pull request, space separated. At least one should run the built app (smoke-test).
         type: string
         required: true
       deploy-workflow:

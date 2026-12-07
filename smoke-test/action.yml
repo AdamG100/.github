@@ -1,0 +1,97 @@
+name: Smoke test
+description: >-
+  Starts a built app, waits until it answers, then requests each path and fails
+  if any of them returns an error. A build that passes can still fail on every
+  request, so dependency updates are only merged once this has passed too.
+
+# Use it in a repository's pull request checks, after the build:
+#
+#   - uses: AdamG100/.github/smoke-test@main
+#     with:
+#       start: npx wrangler dev --port 8787
+#       url: http://127.0.0.1:8787
+#       paths: / /api
+#
+# The app runs from the pull request's checkout with the job's read-only token.
+# Nothing here needs a secret.
+
+inputs:
+  start:
+    description: Command that starts the app and keeps running, run from the working directory
+    required: true
+  url:
+    description: Where the app answers, with no trailing slash, such as http://127.0.0.1:3000
+    required: true
+  paths:
+    description: Paths to request, separated by spaces or new lines. Each must answer with a status below 400.
+    required: false
+    default: /
+  timeout:
+    description: Seconds to wait for the app to start answering
+    required: false
+    default: "120"
+  error-pattern:
+    description: An extended regular expression. If it matches a line of the app's output, the test fails even when every status was fine. Empty to skip.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Smoke test
+      shell: bash
+      env:
+        START: ${{ inputs.start }}
+        URL: ${{ inputs.url }}
+        PATHS: ${{ inputs.paths }}
+        TIMEOUT: ${{ inputs.timeout }}
+        ERROR_PATTERN: ${{ inputs.error-pattern }}
+      run: |
+        set -uo pipefail
+        log=$(mktemp)
+
+        # Its own process group, so everything it starts is stopped at the end.
+        setsid bash -c "$START" > "$log" 2>&1 < /dev/null &
+        pid=$!
+        trap 'kill -- "-$pid" 2>/dev/null || true' EXIT
+
+        show_log() {
+          echo "::group::App output"
+          cat "$log"
+          echo "::endgroup::"
+        }
+
+        echo "Waiting for $URL"
+        deadline=$((SECONDS + TIMEOUT))
+        until curl -s -o /dev/null --max-time 10 "$URL/"; do
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error::The app stopped before it answered."
+            show_log
+            exit 1
+          fi
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "::error::The app did not answer within ${TIMEOUT}s."
+            show_log
+            exit 1
+          fi
+          sleep 2
+        done
+
+        failed=0
+        for path in $PATHS; do
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$URL$path")
+          if [ "$code" -ge 400 ] || [ "$code" = 000 ]; then
+            echo "::error::$path answered $code"
+            failed=1
+          else
+            echo "$path answered $code"
+          fi
+        done
+
+        if [ -n "$ERROR_PATTERN" ] && grep -En -- "$ERROR_PATTERN" "$log"; then
+          echo "::error::The app's output has errors in it (lines above)."
+          failed=1
+        fi
+
+        [ "$failed" = 0 ] || show_log
+        exit "$failed"
