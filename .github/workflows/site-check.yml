@@ -1,0 +1,116 @@
+name: Site check
+
+# Requests a live site's pages, and opens an issue that mentions the owner when any
+# of them is broken (alert/action.yml). The issue closes once they all answer again.
+#
+# A repository calls this after each deploy and on a schedule. The checks on a pull
+# request run the app on a test machine; this is what finds a deploy that failed, or
+# that only breaks in production.
+
+on:
+  workflow_call:
+    inputs:
+      url:
+        description: The live site, with no trailing slash, such as https://example.com
+        type: string
+        required: true
+      paths:
+        description: Paths to request, separated by spaces. Each must answer with a status below 400.
+        type: string
+        default: /
+      deploy-check:
+        description: >-
+          Name of the check that reports the deploy on the commit, such as
+          "Workers Builds: my-app". It is waited for first, except on a schedule.
+        type: string
+        default: ""
+
+jobs:
+  check:
+    name: Check the live site
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      checks: read
+      issues: write
+    # A newer deploy replaces the one being waited for. A scheduled check doesn't.
+    concurrency:
+      group: site-check-${{ github.repository }}
+      cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+    steps:
+      - name: Check
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          URL: ${{ inputs.url }}
+          PATHS: ${{ inputs.paths }}
+          DEPLOY_CHECK: ${{ inputs.deploy-check }}
+        run: |
+          set -uo pipefail
+          problems=()
+
+          if [ -n "$DEPLOY_CHECK" ] && [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "Waiting for \"$DEPLOY_CHECK\" on ${GITHUB_SHA::7}"
+            state=
+            deadline=$((SECONDS + 1200))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              state=$(gh api --method GET "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs" -f check_name="$DEPLOY_CHECK" \
+                --jq '.check_runs | sort_by(.started_at) | last | select(.status == "completed") | .conclusion' || true)
+              [ -z "$state" ] || break
+              sleep 15
+            done
+            echo "The deploy: ${state:-no result}"
+            case "$state" in
+              # Cancelled or skipped: a newer commit is deployed in its place.
+              success | neutral | skipped | cancelled) sleep 15 ;;
+              "") problems+=("The deploy has not finished 20 minutes after the merge.") ;;
+              *) problems+=("The deploy failed, so the site still runs the version before it.") ;;
+            esac
+          fi
+
+          # A page is broken if it fails three times in a row, 20 seconds apart.
+          read -ra left <<< "$PATHS"
+          for attempt in 1 2 3; do
+            broken=()
+            answers=()
+            for path in "${left[@]}"; do
+              code=$(curl -sL -o /dev/null -w '%{http_code}' --max-time 30 "$URL$path") || code=000
+              echo "$path answered $code"
+              if [ "$code" -ge 400 ] || [ "$code" = 000 ]; then
+                broken+=("$path")
+                answers+=("$code")
+              fi
+            done
+            left=("${broken[@]}")
+            [ "${#left[@]}" -gt 0 ] || break
+            [ "$attempt" = 3 ] || sleep 20
+          done
+          for i in "${!left[@]}"; do
+            if [ "${answers[$i]}" = 000 ]; then
+              problems+=("$URL${left[$i]} does not answer.")
+            else
+              problems+=("$URL${left[$i]} answers with error ${answers[$i]}.")
+            fi
+          done
+
+          for problem in "${problems[@]}"; do echo "::error::$problem"; done
+          {
+            echo "problems<<END_OF_PROBLEMS"
+            printf '%s\n' "${problems[@]}"
+            echo "END_OF_PROBLEMS"
+            echo "broken=$([ "${#problems[@]}" -gt 0 ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Alert, or clear the alert
+        uses: AdamG100/.github/alert@main
+        with:
+          title: The live site is broken
+          items: ${{ steps.check.outputs.problems }}
+          details: |
+            Found by [this check](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). The newest commit is ${{ github.sha }}. If it caused this, revert it or roll back the deploy.
+
+      - name: Fail if the site is broken
+        if: steps.check.outputs.broken == 'true'
+        run: exit 1
