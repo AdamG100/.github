@@ -2,26 +2,25 @@ name: Dependency updates
 
 # The rules for Dependabot's pull requests, kept here once for every repository.
 # Each repository calls this from its own .github/workflows/dependency-updates.yml
-# when its checks finish on a pull request, and every day on a schedule.
+# when its checks finish on a pull request, and a few times a night on a
+# schedule.
 #
-# Dependabot looks for newer versions every two days (each repository's
-# .github/dependabot.yml). Minor and patch updates come gathered into one pull
-# request (*-updates), security fixes into another (*-security), and each major
-# update comes on its own:
+# Dependabot looks for newer versions every night, before the first of those runs (each
+# repository's .github/dependabot.yml). Minor and patch updates come gathered into one
+# pull request per ecosystem (*-updates), security fixes into another (*-security),
+# and each major update comes on its own:
 #
-#   security fixes    merged once the checks pass: the *-security group, or a
-#                     pull request for a package with an open security alert or a
+#   security fixes    merged once the checks pass, at any time: the *-security group,
+#                     or a pull request for a package with an open security alert or a
 #                     version listed in GitHub's advisory database. Never closed:
 #                     Dependabot doesn't offer a release again once its pull
 #                     request is closed.
-#   other updates     merged once the checks pass and the pull request holds at
-#                     least MIN_UPDATES packages, or one of them has been out
-#                     MAX_WAIT_DAYS days. Until then Dependabot adds to it. Major
-#                     updates follow the same rule. Their days count from the
-#                     first pull request for that major version, since a package
-#                     that releases often would otherwise start again each time.
-#                     One is merged in each run, so a broken site can be traced to
-#                     the update that broke it.
+#   other updates     held for a nightly run (or a manual one), which merges
+#                     everything whose checks have passed, oldest first, and deploys
+#                     once at the end. At most one major update goes in each run,
+#                     so a broken site can be traced to it. An update that conflicts
+#                     with one merged before it goes in a later run, once Dependabot
+#                     has rebased it and it has been tested again.
 #   superseded        a pull request for one package that a group pull request
 #                     also updates is closed
 #   failed            a failed check is run again once, in case it was a fluke.
@@ -70,8 +69,6 @@ on:
 
 env:
   # The settings for every repository.
-  MIN_UPDATES: 3
-  MAX_WAIT_DAYS: 14
   STALE_DAYS: 3
   ALERT_DAYS: 1
 
@@ -160,26 +157,11 @@ jobs:
             esac
           }
 
-          # When a version of a package was published, in seconds.
-          published() {
-            local at=
-            case "$ecosystem" in
-              npm_and_yarn) at=$(npm view "$1" time --json 2>/dev/null | jq -r --arg v "$2" '.[$v] // empty') ;;
-              pip | uv | poetry) at=$(curl -fsS "https://pypi.org/pypi/$1/$2/json" 2>/dev/null | jq -r '[.urls[].upload_time_iso_8601] | min // empty') ;;
-              github_actions)
-                local repo
-                repo=$(cut -d/ -f1-2 <<< "$1")
-                at=$(gh api "repos/$repo/releases/tags/v${2#v}" --jq .published_at 2>/dev/null ||
-                  gh api "repos/$repo/releases/tags/${2#v}" --jq .published_at 2>/dev/null) ;;
-            esac
-            [ -n "$at" ] && date -d "$at" +%s
-          }
-
-          # The packages and versions a commit of Dependabot's updates. A name with a
-          # scope is in quotes there.
+          # The packages a commit of Dependabot's updates. A name with a scope is in
+          # quotes there.
           updates_in() {
             gh api "repos/$GH_REPO/commits/$1" --jq .commit.message |
-              awk '/^- dependency-name: /{n=$3; gsub(/["\047]/, "", n)} /^  dependency-version: /{print n, $2}'
+              awk '/^- dependency-name: /{n=$3; gsub(/["\047]/, "", n); print n}'
           }
 
           close() {
@@ -217,43 +199,25 @@ jobs:
               [ "$(gh pr view "$2" --json state --jq .state)" = MERGED ]
           }
 
-          # Splits the title of a pull request for one package into name, from, to
-          # and where ("" or " in /directory").
+          # Splits the title of a pull request for one package into name, from and to.
           parse() {
-            name='' from='' to='' where=''
-            [[ $1 =~ ^(Bump|Update)\ ([^ ]+)\ (requirement\ )?from\ ([^ ]+)\ to\ ([^ ]+)(.*)$ ]] || return 1
-            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[4]} to=${BASH_REMATCH[5]} where=${BASH_REMATCH[6]}
+            name='' from='' to=''
+            [[ $1 =~ ^(Bump|Update)\ ([^ ]+)\ (requirement\ )?from\ ([^ ]+)\ to\ ([^ ]+) ]] || return 1
+            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[4]} to=${BASH_REMATCH[5]}
             from=$(sed -E 's/^[^0-9]*//' <<< "$from")
             to=$(sed -E 's/^[^0-9]*//' <<< "$to")
           }
 
-          # When the first pull request for this major version of a package was
-          # opened, in seconds. Takes the ecosystem, name, from, to and where.
-          first_offered() {
-            local prefix="dependabot/$1/" n=$2 old=${3%%.*} new=${4%%.*} dir=$5 first='' at title
-            if [ "$old" = "$new" ]; then return 1; fi
-            while IFS=$'\t' read -r at title; do
-              parse "$title" || continue
-              if [ "$name" = "$n" ] && [ "$where" = "$dir" ] &&
-                 [ "${from%%.*}" = "$old" ] && [ "${to%%.*}" = "$new" ]; then
-                first=$at
-                break
-              fi
-            done < <(jq -r --arg p "$prefix" 'map(select(.headRefName | startswith($p))) | sort_by(.createdAt)[] | "\(.createdAt)\t\(.title)"' <<< "$history")
-            [ -n "$first" ] && date -d "$first" +%s
-          }
-
-          # Without these the rules below would act on half the picture.
-          fields=number,author,headRefName,headRefOid,title,createdAt,baseRefName
-          unlisted() {
+          # Without this the rules below would act on half the picture.
+          fields=number,author,headRefName,headRefOid,title,baseRefName
+          # Oldest first, so one that has waited is not passed over for a newer one.
+          if ! all=$(gh pr list --state open --limit 100 --json "$fields" \
+            --jq "sort_by(.number) | [.[] | select((.author.login == \"app/dependabot\" or .author.login == \"dependabot\")
+                                and (.headRefName | startswith(\"dependabot/\"))
+                                and .baseRefName == \"$DEFAULT_BRANCH\")]"); then
             echo "::error::The pull requests could not be listed."
             exit 1
-          }
-          all=$(gh pr list --state open --limit 100 --json "$fields" \
-            --jq "[.[] | select((.author.login == \"app/dependabot\" or .author.login == \"dependabot\")
-                                and (.headRefName | startswith(\"dependabot/\"))
-                                and .baseRefName == \"$DEFAULT_BRANCH\")]") || unlisted
-          history=$(gh pr list --state all --author app/dependabot --limit 300 --json headRefName,title,createdAt) || unlisted
+          fi
 
           # The open security alerts.
           if ! alerts=$(gh api "repos/$GH_REPO/dependabot/alerts?state=open&per_page=100" \
@@ -269,18 +233,19 @@ jobs:
               updates_in "$sha" | awk -v e="$eco" -v n="$number" '{print e, $1, n}'
             done)
 
-          prs=$(jq -r '.[] | "\(.number)\t\(.headRefName)\t\(.headRefOid)\t\(.createdAt)\t\(.title)"' <<< "$all")
+          prs=$(jq -r '.[] | "\(.number)\t\(.headRefName)\t\(.headRefOid)\t\(.title)"' <<< "$all")
 
           merged=false
-          merged_one=false
-          while IFS=$'\t' read -r pr branch sha created title; do
+          merged_any=false
+          merged_major=false
+          while IFS=$'\t' read -r pr branch sha title; do
             [ -n "$pr" ] || continue
             ecosystem=$(cut -d/ -f2 <<< "$branch")
             group=false
             grep -q ' group' <<< "$title" && group=true
             security=false
             if [ "$group" = true ]; then
-              name='' from='' to='' where=''
+              name='' from='' to=''
               if grep -qE -- '-security group' <<< "$title"; then security=true; fi
             elif parse "$title"; then
               security=$(vulnerable "$name" "$from")
@@ -328,7 +293,8 @@ jobs:
               continue
             fi
             if [ "$(mergeable "$pr")" = CONFLICTING ]; then
-              if [ "$idle" -ge "$STALE_DAYS" ]; then
+              # Not stuck if what this run has just merged could be the cause.
+              if [ "$merged_any" = false ] && [ "$idle" -ge "$STALE_DAYS" ]; then
                 stuck "$pr" "conflicts with $DEFAULT_BRANCH"
               else
                 echo "#$pr waits: it conflicts with $DEFAULT_BRANCH, which Dependabot resolves."
@@ -336,50 +302,34 @@ jobs:
               continue
             fi
 
-            if [ "$security" != true ]; then
-              updates=$(updates_in "$sha")
-              count=$(grep -c . <<< "$updates" || true)
-
-              # The oldest publication date found, or when the pull request was
-              # opened if there is none (Docker images, for one).
-              oldest=$(date -d "$created" +%s)
-              found=false
-              while read -r n v; do
-                [ -n "$n" ] || continue
-                at=$(published "$n" "$v") || continue
-                if [ "$found" = false ] || [ "$at" -lt "$oldest" ]; then oldest=$at; fi
-                found=true
-              done <<< "$updates"
-              if [ "$group" = false ] && [ -n "$name" ] &&
-                 at=$(first_offered "$ecosystem" "$name" "$from" "$to" "$where") && [ "$at" -lt "$oldest" ]; then
-                oldest=$at
-              fi
-              days=$(( (now - oldest) / 86400 ))
-
-              if [ "$count" -lt "$MIN_UPDATES" ] && [ "$days" -lt "$MAX_WAIT_DAYS" ]; then
-                echo "#$pr waits: $count update(s), the oldest out $days day(s). Merged at $MIN_UPDATES updates or $MAX_WAIT_DAYS days."
+            major=false
+            if [ "$security" = true ]; then
+              reason="a security fix"
+            else
+              if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
+                echo "#$pr is ready, and waits for a nightly run."
                 continue
               fi
-              reason="$count update(s), the oldest out $days day(s)"
-            else
-              reason="a security fix"
-            fi
-
-            # Each was tested on its own, not with the others, and one at a time shows
-            # which one broke the site. The next one goes on the next run.
-            if [ "$security" != true ] && [ "$merged_one" = true ]; then
-              echo "#$pr waits: another update was merged in this run."
-              continue
+              # A Docker image can also move from one digest to another, with no version.
+              if [[ $from =~ ^[0-9]+([.-]|$) && $to =~ ^[0-9]+([.-]|$) ]] &&
+                 [ "${from%%[.-]*}" != "${to%%[.-]*}" ]; then major=true; fi
+              if [ "$major" = true ] && [ "$merged_major" = true ]; then
+                echo "#$pr waits: another major update was merged in this run."
+                continue
+              fi
+              reason="nightly"
             fi
 
             echo "Merging #$pr ($reason): $title"
             if merge "$GH_TOKEN" "$pr" "$sha"; then
-              merged_one=true
+              merged_any=true
               merged=true
+              if [ "$major" = true ]; then merged_major=true; fi
             elif [ "$ecosystem" = github_actions ] && [ -n "$MERGE_TOKEN" ] &&
                  merge "$MERGE_TOKEN" "$pr" "$sha"; then
               # Merged with a person's token, the push starts the workflows itself.
-              merged_one=true
+              merged_any=true
+              if [ "$major" = true ]; then merged_major=true; fi
             elif [ "$(mergeable "$pr")" = CONFLICTING ]; then
               echo "#$pr waits: it conflicts with $DEFAULT_BRANCH, which Dependabot resolves."
             elif [ "$ecosystem" = github_actions ] && [ -z "$MERGE_TOKEN" ]; then
