@@ -1,0 +1,67 @@
+name: Alert
+description: >-
+  Keeps one open issue for as long as something needs a person. It opens the issue
+  and mentions the owner, comments when something new is added to it, and closes it
+  once nothing is left.
+
+# Needs `issues: write`. GitHub sends no email for a failed run that a bot started,
+# such as a deploy after a dependency update, so a failure is raised as an issue.
+
+inputs:
+  title:
+    description: The issue's title. One issue is kept open for each title.
+    required: true
+  items:
+    description: >-
+      What needs a person, one per line. Empty closes the issue. Keep the wording
+      of a problem the same between runs, since a new line is announced.
+    required: false
+    default: ""
+  details:
+    description: Text shown under the list. A change to it is not announced.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Update the issue
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        OWNER: ${{ github.repository_owner }}
+        TITLE: ${{ inputs.title }}
+        ITEMS: ${{ inputs.items }}
+        DETAILS: ${{ inputs.details }}
+      run: |
+        set -euo pipefail
+
+        # Only an issue this action opened: anyone can open one with the same
+        # title in a public repository.
+        issue=$(gh issue list --state open --limit 200 --json number,title,author,body |
+          jq -c --arg t "$TITLE" '[.[] | select(.title == $t and .author.login == "app/github-actions")][0] // empty')
+        number=$(jq -r '.number // empty' <<< "$issue")
+
+        list=$(sed -E '/^[[:space:]]*$/d; s/^/- /' <<< "$ITEMS")
+        if [ -z "$list" ]; then
+          if [ -n "$number" ]; then
+            gh issue close "$number" --comment "Nothing here needs you any more."
+          else
+            echo "Nothing needs a person."
+          fi
+          exit 0
+        fi
+
+        body=$(printf '@%s, this needs you:\n\n%s\n\n%s\n\nThis closes by itself once it is sorted.\n' "$OWNER" "$list" "$DETAILS")
+        if [ -z "$number" ]; then
+          gh issue create --title "$TITLE" --body "$body" --assignee "$OWNER"
+          exit 0
+        fi
+
+        # An edit notifies nobody, so anything new is also a comment.
+        new=$(grep -vxFf <(jq -r '.body' <<< "$issue" | tr -d '\r') <<< "$list" || true)
+        gh issue edit "$number" --body "$body"
+        if [ -n "$new" ]; then
+          gh issue comment "$number" --body "$(printf '@%s, new since the last look:\n\n%s\n' "$OWNER" "$new")"
+        fi

@@ -2,34 +2,48 @@ name: Dependency updates
 
 # The rules for Dependabot's pull requests, kept here once for every repository.
 # Each repository calls this from its own .github/workflows/dependency-updates.yml
-# when its checks finish on a pull request, and every two days on a schedule.
+# when its checks finish on a pull request, and every day on a schedule.
 #
 # Dependabot looks for newer versions every two days (each repository's
 # .github/dependabot.yml). Minor and patch updates come gathered into one pull
 # request (*-updates), security fixes into another (*-security), and each major
-# update comes on its own. Every open Dependabot pull request ends up merged or
-# closed:
+# update comes on its own:
 #
 #   security fixes    merged once the checks pass: the *-security group, or a
-#                     pull request that moves a package off a version listed as
-#                     vulnerable in GitHub's advisory database
+#                     pull request for a package with an open security alert or a
+#                     version listed in GitHub's advisory database. Never closed:
+#                     Dependabot doesn't offer a release again once its pull
+#                     request is closed.
 #   other updates     merged once the checks pass and the pull request holds at
 #                     least MIN_UPDATES packages, or one of them has been out
-#                     MAX_WAIT_DAYS days. Until then Dependabot adds to it.
+#                     MAX_WAIT_DAYS days. Until then Dependabot adds to it. Major
+#                     updates follow the same rule. Their days count from the
+#                     first pull request for that major version, since a package
+#                     that releases often would otherwise start again each time.
+#                     One is merged in each run, so a broken site can be traced to
+#                     the update that broke it.
 #   superseded        a pull request for one package that a group pull request
 #                     also updates is closed
 #   failed            a failed check is run again once, in case it was a fluke.
-#                     If it fails again, a pull request for one package is closed:
-#                     Dependabot skips that version and offers the next one. A
-#                     group or a security fix stays open for a person, since
-#                     closing a group only brings it back two days later.
+#                     If it fails again, a pull request for one package is closed
+#                     with a comment that mentions the owner, and Dependabot
+#                     offers the next version. A group or a security fix stays
+#                     open and is listed in the issue below.
 #   stuck             a pull request with no result from its checks, or a
-#                     conflict, for STALE_DAYS days is closed. Dependabot opens
-#                     a fresh one if the update is still needed.
+#                     conflict, for STALE_DAYS days. Dependabot is asked to
+#                     recreate it once, if there is a merge-token, since it takes
+#                     no commands from a workflow's own token. After that it is
+#                     listed in the issue below.
 #
-# GitHub doesn't let a workflow's own token merge a change to a workflow, which
-# is what an update of a GitHub Action is. Those are merged with the merge-token
-# secret when there is one, and otherwise wait for a person.
+# What needs a person is kept in one issue, "Dependency updates need attention",
+# which mentions the owner and closes once nothing is left (alert/action.yml). It
+# is updated on the schedule and on a manual run. It also lists security alerts
+# still open after ALERT_DAYS days, by link only, since the repository may be
+# public.
+#
+# An update of a GitHub Action changes workflow files, which GitHub can refuse to
+# let a workflow's own token merge. That token is tried first, then the merge-token
+# secret when there is one, and otherwise the update waits for a person.
 # Nothing from a pull request is checked out or run here.
 
 on:
@@ -51,7 +65,7 @@ on:
         default: ""
     secrets:
       merge-token:
-        description: A token allowed to change workflows (contents, pull requests and workflows), to merge updates of GitHub Actions
+        description: A person's token allowed to change workflows (contents, pull requests and workflows), to merge updates of GitHub Actions that the workflow's own token can't, and ask Dependabot to recreate a stuck pull request
         required: false
 
 env:
@@ -59,6 +73,7 @@ env:
   MIN_UPDATES: 3
   MAX_WAIT_DAYS: 14
   STALE_DAYS: 3
+  ALERT_DAYS: 1
 
 jobs:
   merge:
@@ -71,25 +86,34 @@ jobs:
     runs-on: ubuntu-latest
     concurrency:
       group: dependency-updates-${{ github.repository }}
-    permissions:
-      contents: write
-      pull-requests: write
-      actions: write
+    # The permissions are the caller's:
+    #   contents, pull-requests, actions: write
+    #   issues: write                 for the issue
+    #   vulnerability-alerts: read    for the security alerts
 
     steps:
       - name: Merge or close
+        id: updates
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           MERGE_TOKEN: ${{ secrets.merge-token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          OWNER: ${{ github.repository_owner }}
           CHECK_WORKFLOWS: ${{ inputs.check-workflows }}
           DEPLOY_WORKFLOW: ${{ inputs.deploy-workflow }}
           DEPLOY_ARGS: ${{ inputs.deploy-args }}
         run: |
           set -uo pipefail
           now=$(date +%s)
+          attention=()
+          failed=false
+
+          # Something for a person: listed in the issue, so worded the same each time.
+          flag() {
+            echo "::warning::$1"
+            attention+=("$1")
+          }
 
           # The state of a check workflow on a commit: passed, failed, pending or
           # missing. A failure on the first attempt is run again and counts as pending.
@@ -121,12 +145,19 @@ jobs:
             esac
           }
 
-          # Whether a package at a version has a known vulnerability.
+          # Whether a package at a version has a known vulnerability: true, false,
+          # or unknown if that can't be looked up.
           vulnerable() {
-            local eco
+            local eco found
+            if jq -e --arg n "$1" 'any(.[]; .package == $n)' <<< "$alerts" >/dev/null; then echo true; return; fi
             eco=$(advisory_ecosystem "$ecosystem")
-            [ -n "$eco" ] &&
-              [ "$(gh api "/advisories?ecosystem=$eco&affects=$1@$2&per_page=1" --jq 'length' 2>/dev/null)" -gt 0 ] 2>/dev/null
+            if [ -z "$eco" ]; then echo false; return; fi
+            found=$(gh api "/advisories?ecosystem=$eco&affects=$1@$2&per_page=1" --jq 'length' 2>/dev/null)
+            case "$found" in
+              0) echo false ;;
+              [1-9]*) echo true ;;
+              *) echo unknown ;;
+            esac
           }
 
           # When a version of a package was published, in seconds.
@@ -144,10 +175,11 @@ jobs:
             [ -n "$at" ] && date -d "$at" +%s
           }
 
-          # The packages and versions a commit of Dependabot's updates.
+          # The packages and versions a commit of Dependabot's updates. A name with a
+          # scope is in quotes there.
           updates_in() {
             gh api "repos/$GH_REPO/commits/$1" --jq .commit.message |
-              awk '/^- dependency-name: /{n=$3} /^  dependency-version: /{print n, $2}'
+              awk '/^- dependency-name: /{n=$3; gsub(/["\047]/, "", n)} /^  dependency-version: /{print n, $2}'
           }
 
           close() {
@@ -155,11 +187,80 @@ jobs:
             gh pr close "$1" --delete-branch --comment "Closed by the dependency updates workflow: $2" >/dev/null
           }
 
-          all=$(gh pr list --state open --limit 100 \
-            --json number,author,headRefName,headRefOid,title,createdAt,baseRefName \
+          # A pull request that has been waiting on Dependabot or on GitHub too long.
+          stuck() {
+            local asked
+            asked=$(gh pr view "$1" --json comments --jq '[.comments[] | select(.body == "@dependabot recreate")] | length')
+            if [ -n "$MERGE_TOKEN" ] && [ "$asked" = 0 ] &&
+               GH_TOKEN=$MERGE_TOKEN gh pr comment "$1" --body "@dependabot recreate" >/dev/null; then
+              echo "#$1 $2. Asked Dependabot to recreate it."
+            else
+              flag "#$1 $2. Comment \`@dependabot recreate\` on it, or close it if it isn't needed."
+            fi
+          }
+
+          # Whether it can be merged. GitHub works that out when first asked.
+          mergeable() {
+            local state=
+            for _ in 1 2 3 4 5; do
+              state=$(gh pr view "$1" --json mergeable --jq .mergeable)
+              [ "$state" = UNKNOWN ] || break
+              sleep 3
+            done
+            echo "$state"
+          }
+
+          # Merges a pull request with a token. The merge counts even if a later step,
+          # such as deleting the branch, fails.
+          merge() {
+            GH_TOKEN=$1 gh pr merge "$2" --squash --delete-branch --match-head-commit "$3" ||
+              [ "$(gh pr view "$2" --json state --jq .state)" = MERGED ]
+          }
+
+          # Splits the title of a pull request for one package into name, from, to
+          # and where ("" or " in /directory").
+          parse() {
+            name='' from='' to='' where=''
+            [[ $1 =~ ^(Bump|Update)\ ([^ ]+)\ (requirement\ )?from\ ([^ ]+)\ to\ ([^ ]+)(.*)$ ]] || return 1
+            name=${BASH_REMATCH[2]} from=${BASH_REMATCH[4]} to=${BASH_REMATCH[5]} where=${BASH_REMATCH[6]}
+            from=$(sed -E 's/^[^0-9]*//' <<< "$from")
+            to=$(sed -E 's/^[^0-9]*//' <<< "$to")
+          }
+
+          # When the first pull request for this major version of a package was
+          # opened, in seconds. Takes the ecosystem, name, from, to and where.
+          first_offered() {
+            local prefix="dependabot/$1/" n=$2 old=${3%%.*} new=${4%%.*} dir=$5 first='' at title
+            if [ "$old" = "$new" ]; then return 1; fi
+            while IFS=$'\t' read -r at title; do
+              parse "$title" || continue
+              if [ "$name" = "$n" ] && [ "$where" = "$dir" ] &&
+                 [ "${from%%.*}" = "$old" ] && [ "${to%%.*}" = "$new" ]; then
+                first=$at
+                break
+              fi
+            done < <(jq -r --arg p "$prefix" 'map(select(.headRefName | startswith($p))) | sort_by(.createdAt)[] | "\(.createdAt)\t\(.title)"' <<< "$history")
+            [ -n "$first" ] && date -d "$first" +%s
+          }
+
+          # Without these the rules below would act on half the picture.
+          fields=number,author,headRefName,headRefOid,title,createdAt,baseRefName
+          unlisted() {
+            echo "::error::The pull requests could not be listed."
+            exit 1
+          }
+          all=$(gh pr list --state open --limit 100 --json "$fields" \
             --jq "[.[] | select((.author.login == \"app/dependabot\" or .author.login == \"dependabot\")
                                 and (.headRefName | startswith(\"dependabot/\"))
-                                and .baseRefName == \"$DEFAULT_BRANCH\")]")
+                                and .baseRefName == \"$DEFAULT_BRANCH\")]") || unlisted
+          history=$(gh pr list --state all --author app/dependabot --limit 300 --json headRefName,title,createdAt) || unlisted
+
+          # The open security alerts.
+          if ! alerts=$(gh api "repos/$GH_REPO/dependabot/alerts?state=open&per_page=100" \
+               --jq '[.[] | {number, created_at, package: .dependency.package.name}]' 2>/dev/null); then
+            alerts='[]'
+            flag "The security alerts can't be read. The workflow needs \`vulnerability-alerts: read\`, and Dependabot alerts must be on."
+          fi
 
           # Which group pull request updates each package: "ecosystem name number".
           grouped=$(jq -r '.[] | select(.title | test(" group")) | "\(.number) \(.headRefOid) \(.headRefName)"' <<< "$all" |
@@ -169,36 +270,30 @@ jobs:
             done)
 
           prs=$(jq -r '.[] | "\(.number)\t\(.headRefName)\t\(.headRefOid)\t\(.createdAt)\t\(.title)"' <<< "$all")
-          if [ -n "$BRANCH" ]; then
-            prs=$(awk -F'\t' -v b="$BRANCH" '$2 == b' <<< "$prs")
-          fi
 
           merged=false
+          merged_one=false
           while IFS=$'\t' read -r pr branch sha created title; do
             [ -n "$pr" ] || continue
             ecosystem=$(cut -d/ -f2 <<< "$branch")
             group=false
             grep -q ' group' <<< "$title" && group=true
-            name= version=
-            if [ "$group" = false ] &&
-               [[ $title =~ ^(Bump|Update)\ ([^ ]+)\ (requirement\ )?from\ ([^ ]+)\ to ]]; then
-              name=${BASH_REMATCH[2]}
-              version=$(sed -E 's/^[^0-9]*//' <<< "${BASH_REMATCH[4]}")
+            security=false
+            if [ "$group" = true ]; then
+              name='' from='' to='' where=''
+              if grep -qE -- '-security group' <<< "$title"; then security=true; fi
+            elif parse "$title"; then
+              security=$(vulnerable "$name" "$from")
+            else
+              security=unknown
             fi
 
-            if [ -n "$name" ]; then
+            if [ -n "$name" ] && [ "$security" = false ]; then
               by=$(awk -v e="$ecosystem" -v n="$name" '$1 == e && $2 == n {print $3; exit}' <<< "$grouped")
               if [ -n "$by" ]; then
                 close "$pr" "#$by updates $name as well."
                 continue
               fi
-            fi
-
-            security=false
-            if grep -qE -- '-security group' <<< "$title"; then
-              security=true
-            elif [ -n "$name" ] && vulnerable "$name" "$version"; then
-              security=true
             fi
 
             state=passed
@@ -211,10 +306,12 @@ jobs:
             done
 
             if [ "$state" = failed ]; then
-              if [ "$group" = true ] || [ "$security" = true ]; then
-                echo "#$pr stays open for a person: $failed_workflow failed on ${sha::7}."
+              if [ "$group" = true ]; then
+                flag "#$pr fails $failed_workflow, run twice, which holds back every update in it. Fix it, or ignore the update that breaks it in \`dependabot.yml\`."
+              elif [ "$security" != false ]; then
+                flag "#$pr may be a security fix and fails $failed_workflow, run twice."
               else
-                close "$pr" "$failed_workflow failed on it, run twice. Dependabot offers the next version of $name when there is one."
+                close "$pr" "$failed_workflow failed on it, run twice. Dependabot offers the next version of $name when there is one. @$OWNER, this version needs changes in the app if you want it."
               fi
               continue
             fi
@@ -224,22 +321,22 @@ jobs:
             idle=$(( (now - $(date -d "$pushed" +%s)) / 86400 ))
             if [ "$state" != passed ]; then
               if [ "$idle" -ge "$STALE_DAYS" ]; then
-                close "$pr" "its checks have had no result for $idle days. Dependabot opens a fresh pull request if the update is still needed."
+                stuck "$pr" "has had no result from its checks for $STALE_DAYS days or more"
               else
                 echo "#$pr waits: the checks are $state on ${sha::7}."
               fi
               continue
             fi
-            if [ "$(gh pr view "$pr" --json mergeable --jq .mergeable)" = CONFLICTING ]; then
+            if [ "$(mergeable "$pr")" = CONFLICTING ]; then
               if [ "$idle" -ge "$STALE_DAYS" ]; then
-                close "$pr" "it has conflicted with $DEFAULT_BRANCH for $idle days. Dependabot opens a fresh pull request if the update is still needed."
+                stuck "$pr" "conflicts with $DEFAULT_BRANCH"
               else
                 echo "#$pr waits: it conflicts with $DEFAULT_BRANCH, which Dependabot resolves."
               fi
               continue
             fi
 
-            if [ "$security" = false ]; then
+            if [ "$security" != true ]; then
               updates=$(updates_in "$sha")
               count=$(grep -c . <<< "$updates" || true)
 
@@ -253,6 +350,10 @@ jobs:
                 if [ "$found" = false ] || [ "$at" -lt "$oldest" ]; then oldest=$at; fi
                 found=true
               done <<< "$updates"
+              if [ "$group" = false ] && [ -n "$name" ] &&
+                 at=$(first_offered "$ecosystem" "$name" "$from" "$to" "$where") && [ "$at" -lt "$oldest" ]; then
+                oldest=$at
+              fi
               days=$(( (now - oldest) / 86400 ))
 
               if [ "$count" -lt "$MIN_UPDATES" ] && [ "$days" -lt "$MAX_WAIT_DAYS" ]; then
@@ -264,24 +365,75 @@ jobs:
               reason="a security fix"
             fi
 
-            if [ "$ecosystem" = github_actions ]; then
-              if [ -z "$MERGE_TOKEN" ]; then
-                echo "#$pr waits for a person: merging an update of a GitHub Action needs the merge-token secret."
-                continue
-              fi
-              # Merged with a person's token, the push starts the workflows itself.
-              echo "Merging #$pr ($reason): $title"
-              GH_TOKEN=$MERGE_TOKEN gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha"
+            # Each was tested on its own, not with the others, and one at a time shows
+            # which one broke the site. The next one goes on the next run.
+            if [ "$security" != true ] && [ "$merged_one" = true ]; then
+              echo "#$pr waits: another update was merged in this run."
               continue
             fi
 
             echo "Merging #$pr ($reason): $title"
-            if gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha"; then
+            if merge "$GH_TOKEN" "$pr" "$sha"; then
+              merged_one=true
               merged=true
+            elif [ "$ecosystem" = github_actions ] && [ -n "$MERGE_TOKEN" ] &&
+                 merge "$MERGE_TOKEN" "$pr" "$sha"; then
+              # Merged with a person's token, the push starts the workflows itself.
+              merged_one=true
+            elif [ "$(mergeable "$pr")" = CONFLICTING ]; then
+              echo "#$pr waits: it conflicts with $DEFAULT_BRANCH, which Dependabot resolves."
+            elif [ "$ecosystem" = github_actions ] && [ -z "$MERGE_TOKEN" ]; then
+              flag "#$pr is ready, but GitHub didn't let the workflow merge this update of a GitHub Action. Merge it, or add the \`DEPENDENCY_MERGE_TOKEN\` secret so the next ones merge by themselves."
+            else
+              flag "#$pr passed its checks but could not be merged."
+              failed=true
             fi
           done <<< "$prs"
 
+          deploy=none
           if [ "$merged" = true ] && [ -n "$DEPLOY_WORKFLOW" ]; then
-            # shellcheck disable=SC2086
-            gh workflow run "$DEPLOY_WORKFLOW" --ref "$DEFAULT_BRANCH" $DEPLOY_ARGS
+            deploy=failed
+            for _ in 1 2 3; do
+              # shellcheck disable=SC2086
+              if gh workflow run "$DEPLOY_WORKFLOW" --ref "$DEFAULT_BRANCH" $DEPLOY_ARGS; then
+                deploy=started
+                break
+              fi
+              sleep 10
+            done
+            if [ "$deploy" = failed ]; then failed=true; fi
           fi
+
+          while read -r url; do
+            [ -n "$url" ] || continue
+            flag "A security alert is still open, with no fix merged: $url"
+          done < <(jq -r --arg repo "$GH_REPO" --argjson before "$((now - ALERT_DAYS * 86400))" \
+            '.[] | select((.created_at | fromdate) < $before) | "https://github.com/\($repo)/security/dependabot/\(.number)"' <<< "$alerts")
+
+          {
+            echo "attention<<END_OF_ATTENTION"
+            printf '%s\n' "${attention[@]}"
+            echo "END_OF_ATTENTION"
+            echo "deploy=$deploy"
+            echo "failed=$failed"
+          } >> "$GITHUB_OUTPUT"
+
+      # Not after a check finishes, when Dependabot is often still rebasing the
+      # other pull requests.
+      - name: Say what needs a person
+        if: github.event_name != 'workflow_run'
+        uses: AdamG100/.github/alert@main
+        with:
+          title: Dependency updates need attention
+          items: ${{ steps.updates.outputs.attention }}
+
+      - name: Say if the deploy didn't start
+        if: steps.updates.outputs.deploy != 'none'
+        uses: AdamG100/.github/alert@main
+        with:
+          title: Merged updates were not deployed
+          items: ${{ steps.updates.outputs.deploy == 'failed' && format('`{0}` could not be started after a merge. Start it by hand.', inputs.deploy-workflow) || '' }}
+
+      - name: Fail if a merge or a deploy failed
+        if: steps.updates.outputs.failed == 'true'
+        run: exit 1

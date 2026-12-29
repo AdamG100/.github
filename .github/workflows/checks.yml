@@ -1,0 +1,55 @@
+name: Checks
+
+# Every repository uses these files from main, so a mistake here reaches all of them
+# at once. The workflows are linted, and the smoke test is run against a site that
+# works and one that doesn't.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # With shellcheck, which the runner has, for the scripts in the workflows.
+      - name: Workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -color
+      # actionlint doesn't read the scripts in actions.
+      - name: Actions
+        run: |
+          for action in */action.yml; do
+            echo "$action"
+            yq '.runs.steps[].run' "$action" | shellcheck -s bash -
+          done
+
+  smoke-test:
+    name: Smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: A site that works
+        uses: ./smoke-test
+        with:
+          start: python3 -m http.server 8001
+          url: http://127.0.0.1:8001
+          paths: / /README.md
+      - name: A site with a broken page
+        id: broken
+        continue-on-error: true
+        uses: ./smoke-test
+        with:
+          start: python3 -m http.server 8002
+          url: http://127.0.0.1:8002
+          paths: / /missing
+      - name: The broken page was found
+        run: '[ "${{ steps.broken.outcome }}" = failure ]'
