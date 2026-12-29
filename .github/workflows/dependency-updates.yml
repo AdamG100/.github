@@ -41,9 +41,9 @@ name: Dependency updates
 # still open after ALERT_DAYS days, by link only, since the repository may be
 # public.
 #
-# GitHub doesn't let a workflow's own token merge a change to a workflow, which
-# is what an update of a GitHub Action is. Those are merged with the merge-token
-# secret when there is one, and otherwise wait for a person.
+# An update of a GitHub Action changes workflow files, which GitHub can refuse to
+# let a workflow's own token merge. That token is tried first, then the merge-token
+# secret when there is one, and otherwise the update waits for a person.
 # Nothing from a pull request is checked out or run here.
 
 on:
@@ -65,7 +65,7 @@ on:
         default: ""
     secrets:
       merge-token:
-        description: A person's token allowed to change workflows (contents, pull requests and workflows), to merge updates of GitHub Actions and ask Dependabot to recreate a stuck pull request
+        description: A person's token allowed to change workflows (contents, pull requests and workflows), to merge updates of GitHub Actions that the workflow's own token can't, and ask Dependabot to recreate a stuck pull request
         required: false
 
 env:
@@ -208,6 +208,13 @@ jobs:
               sleep 3
             done
             echo "$state"
+          }
+
+          # Merges a pull request with a token. The merge counts even if a later step,
+          # such as deleting the branch, fails.
+          merge() {
+            GH_TOKEN=$1 gh pr merge "$2" --squash --delete-branch --match-head-commit "$3" ||
+              [ "$(gh pr view "$2" --json state --jq .state)" = MERGED ]
           }
 
           # Splits the title of a pull request for one package into name, from, to
@@ -365,24 +372,18 @@ jobs:
               continue
             fi
 
-            if [ "$ecosystem" = github_actions ]; then
-              if [ -z "$MERGE_TOKEN" ]; then
-                flag "#$pr is ready, but a workflow can't merge an update of a GitHub Action. Merge it, or add the \`DEPENDENCY_MERGE_TOKEN\` secret so the next ones merge by themselves."
-                continue
-              fi
-              token=$MERGE_TOKEN
-            else
-              token=$GH_TOKEN
-            fi
-
             echo "Merging #$pr ($reason): $title"
-            if GH_TOKEN=$token gh pr merge "$pr" --squash --delete-branch --match-head-commit "$sha" ||
-               [ "$(gh pr view "$pr" --json state --jq .state)" = MERGED ]; then
+            if merge "$GH_TOKEN" "$pr" "$sha"; then
               merged_one=true
+              merged=true
+            elif [ "$ecosystem" = github_actions ] && [ -n "$MERGE_TOKEN" ] &&
+                 merge "$MERGE_TOKEN" "$pr" "$sha"; then
               # Merged with a person's token, the push starts the workflows itself.
-              if [ "$ecosystem" != github_actions ]; then merged=true; fi
+              merged_one=true
             elif [ "$(mergeable "$pr")" = CONFLICTING ]; then
               echo "#$pr waits: it conflicts with $DEFAULT_BRANCH, which Dependabot resolves."
+            elif [ "$ecosystem" = github_actions ] && [ -z "$MERGE_TOKEN" ]; then
+              flag "#$pr is ready, but GitHub didn't let the workflow merge this update of a GitHub Action. Merge it, or add the \`DEPENDENCY_MERGE_TOKEN\` secret so the next ones merge by themselves."
             else
               flag "#$pr passed its checks but could not be merged."
               failed=true

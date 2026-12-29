@@ -94,9 +94,9 @@ us. Security fixes skip the cooldown.
 
 ## GitHub Actions updates
 
-Updates of GitHub Actions change workflow files, which a workflow's own token can't
-merge. They are merged when the repository or organization has a
-`DEPENDENCY_MERGE_TOKEN` secret: a fine-grained token with read and write access to
-contents, pull requests and workflows. Without it, they are listed in the issue once
-they are ready. The token is also used to ask Dependabot to recreate a pull request
+Updates of GitHub Actions change workflow files, which GitHub can refuse to let a
+workflow's own token merge. The own token is tried first. If it is refused, the
+`DEPENDENCY_MERGE_TOKEN` secret is used when the repository or organization has one: a
+fine-grained token with read and write access to contents, pull requests and
+workflows. Without it, the update is listed in the issue. The token is also used to ask Dependabot to recreate a pull request
 that is stuck, since it takes no commands from a workflow's own token.
