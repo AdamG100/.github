@@ -2,9 +2,10 @@ name: Dependency updates
 
 # The rules for Dependabot's pull requests, kept here once for every repository.
 # Each repository calls this from its own .github/workflows/dependency-updates.yml
-# when its checks finish on a pull request, and once a night on a schedule.
+# when its checks finish on a pull request, and a few times a night on a
+# schedule.
 #
-# Dependabot looks for newer versions every night, a few hours before that run (each
+# Dependabot looks for newer versions every night, before the first of those runs (each
 # repository's .github/dependabot.yml). Minor and patch updates come gathered into one
 # pull request per ecosystem (*-updates), security fixes into another (*-security),
 # and each major update comes on its own:
@@ -14,11 +15,11 @@ name: Dependency updates
 #                     version listed in GitHub's advisory database. Never closed:
 #                     Dependabot doesn't offer a release again once its pull
 #                     request is closed.
-#   other updates     held for the nightly run (or a manual one), which merges
+#   other updates     held for a nightly run (or a manual one), which merges
 #                     everything whose checks have passed, oldest first, and deploys
-#                     once at the end. At most one major update goes in each night,
+#                     once at the end. At most one major update goes in each run,
 #                     so a broken site can be traced to it. An update that conflicts
-#                     with one merged before it goes the next night, once Dependabot
+#                     with one merged before it goes in a later run, once Dependabot
 #                     has rebased it and it has been tested again.
 #   superseded        a pull request for one package that a group pull request
 #                     also updates is closed
@@ -306,7 +307,7 @@ jobs:
               reason="a security fix"
             else
               if [ "$GITHUB_EVENT_NAME" = workflow_run ]; then
-                echo "#$pr is ready, and waits for the nightly run."
+                echo "#$pr is ready, and waits for a nightly run."
                 continue
               fi
               # A Docker image can also move from one digest to another, with no version.

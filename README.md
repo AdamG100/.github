@@ -5,16 +5,17 @@ Dependabot's pull requests in every repository that calls it. Each one is merged
 closed, or listed in an issue for you. Change a rule or `STALE_DAYS` there and it
 changes everywhere.
 
-Updates are collected through the day and go out together, once a night at about
-03:00 South African time (01:00 UTC), with one deploy at the end. Only security fixes
-don't wait. To send the waiting updates out sooner, run a repository's "Dependency
+Updates are collected through the day and go out together between midnight and 06:00
+South African time. The run at about 01:00 merges what is ready, with one deploy at the
+end. The runs at about 03:00 and 05:00 do the same for what couldn't go in the one
+before, and deploy nothing if nothing is left. Only security fixes don't wait. To send the waiting updates out sooner, run a repository's "Dependency
 updates" workflow by hand.
 
 | Pull request | What happens |
 | --- | --- |
 | Security fix | Merged as soon as the repository's checks, smoke test included, pass |
-| Other updates | Held for the nightly run, which merges every one whose checks passed, with at most one major update a night |
-| Conflicts with an update merged the same night | Goes the next night, after Dependabot has rebased it and the checks have run again |
+| Other updates | Held for the nightly runs. Each merges every one whose checks passed, with at most one major update a run |
+| Conflicts with an update merged in the same run | Goes in a later run, after Dependabot has rebased it and the checks have run again |
 | One package that a group also updates | Closed |
 | One package whose checks failed twice | Closed with a comment that mentions you; Dependabot offers the next version |
 | A group or security fix whose checks failed | Left open and listed in the issue |
@@ -24,17 +25,18 @@ Minor and patch updates come in one group pull request per ecosystem (npm, pip);
 major update comes on its own, so a breaking one can't hold the rest back. Updates of
 GitHub Actions come in one pull request, major ones included. Dependabot looks for
 updates at midnight South African time, from each repository's `.github/dependabot.yml`.
-The checks then have three hours to finish before the nightly run.
+The checks then have an hour to finish before the first run.
 
-A repository's `.github/workflows/dependency-updates.yml` sets the time of that run:
+A repository's `.github/workflows/dependency-updates.yml` sets the times of the runs:
 
 ```yaml
 schedule:
-  - cron: "5 1 * * *" # 03:05 in South Africa. GitHub can start it some minutes late.
+  # 01:05, 03:05 and 05:05 in South Africa. GitHub can start them some minutes late.
+  - cron: "5 23,1,3 * * *"
 ```
 
 Each update is tested on its own pull request, not together with the others that are
-merged the same night.
+merged in the same run.
 
 A host that deploys every push, such as Cloudflare for mcjarfiles.com, still sees one
 push for each pull request merged, minutes apart at most.
